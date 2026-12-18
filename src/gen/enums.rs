@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use genco::prelude::*;
 use heck::ToLowerCamelCase;
-use uniffi_bindgen::interface::{AsType, Enum, Field};
+use uniffi_bindgen::interface::{AsType, Enum, Field, Type};
 use uniffi_bindgen::pipeline::general::nodes::Literal;
 use uniffi_bindgen::ComponentInterface;
 
@@ -129,48 +129,66 @@ fn debug_struct_field<'a>(debug: &'a str, field: &str) -> Option<&'a str> {
     None
 }
 
-/// Names of every type that emits a top-level Dart class. A variant's Dart
-/// class is named `{Variant}{Enum}`, which can collide with one of these (e.g.
-/// enum `Condition` variant `Field` -> `FieldCondition`, clashing with a record
-/// `FieldCondition`). (Custom types lower to a typedef/converter, not a class
-/// of that name, so they are deliberately excluded.)
-fn reserved_type_names(type_helper: &dyn TypeHelperRenderer) -> HashSet<String> {
-    let ci = type_helper.get_ci();
-    ci.record_definitions()
-        .iter()
-        .map(|d| DartCodeOracle::class_name(d.name()))
-        .chain(ci.enum_definitions().iter().map(|d| DartCodeOracle::class_name(d.name())))
-        .chain(ci.object_definitions().iter().map(|d| DartCodeOracle::class_name(d.name())))
-        .chain(
-            ci.callback_interface_definitions()
-                .iter()
-                .map(|d| DartCodeOracle::class_name(d.name())),
-        )
+/// The type names a variant class must not take, as each is declared in, or
+/// imported into, this component's Dart file: records, enums, objects and their
+/// interfaces, callback interfaces, and custom types, whose name is a `typedef`.
+/// Generated helpers such as `FfiConverter*` and `*ErrorHandler` aren't here.
+fn reserved_type_names(ci: &ComponentInterface) -> HashSet<String> {
+    ci.iter_local_types()
+        .chain(ci.iter_external_types())
+        .filter_map(Type::name)
+        .chain(ci.record_definitions().iter().map(|d| d.name()))
+        .chain(ci.enum_definitions().iter().map(|d| d.name()))
+        .chain(ci.object_definitions().iter().map(|d| d.name()))
+        .chain(ci.callback_interface_definitions().iter().map(|d| d.name()))
+        .map(DartCodeOracle::class_name)
+        .chain(ci.object_definitions().iter().map(|o| DartCodeOracle::object_interface_name(ci, o)))
         .collect()
 }
 
-/// Name a variant's Dart class `{Variant}{Enum}`, suffixing on collision so it
-/// doesn't clash with a same-named top-level type (a duplicate declaration).
-/// Used both where the class is defined and where the FfiConverter's `read`
-/// dispatches to it, so the two stay in sync.
-fn variant_class_name(
-    reserved_type_names: &HashSet<String>,
-    dart_cls_name: &str,
-    variant_name: &str,
-) -> String {
-    let base = format!("{}{}", DartCodeOracle::class_name(variant_name), dart_cls_name);
-    if !reserved_type_names.contains(&base) {
-        return base;
+/// The Dart class name of each variant of `obj`, an enum with variant classes.
+///
+/// A variant's class is `{Variant}{Enum}`, which can clash with another name in
+/// the file: a type (enum `Condition` variant `Field` and record
+/// `FieldCondition`), a custom type's typedef, a sibling (`TimeoutError` and
+/// `TimeoutException` both become `TimeoutException`), or another enum's variant
+/// (`NodeEvent::Channel` and `Event::ChannelNode`). A clash gets a `Variant`
+/// suffix, numbered past any further clash.
+///
+/// Names are given out over every enum at once, so the class and the
+/// converter's `read` always agree. Enums with fields go first, then flat
+/// errors, so a flat error's class never takes a name that a variant with fields
+/// already had. Within each group the order is UniFFI's: by module path, then
+/// by name.
+fn variant_class_names(ci: &ComponentInterface, obj: &Enum) -> Vec<String> {
+    let mut taken = reserved_type_names(ci);
+    let with_fields = ci.enum_definitions().iter().filter(|e| !e.is_flat());
+    let flat_errors = ci.enum_definitions().iter().filter(|e| is_flat_error(ci, e));
+    for e in with_fields.chain(flat_errors) {
+        let enum_cls_name = DartCodeOracle::class_name(e.name());
+        let names: Vec<String> = e
+            .variants()
+            .iter()
+            .map(|v| {
+                let base = format!("{}{enum_cls_name}", DartCodeOracle::class_name(v.name()));
+                let mut name = base.clone();
+                let mut n = 1;
+                while taken.contains(&name) {
+                    name = match n {
+                        1 => format!("{base}Variant"),
+                        _ => format!("{base}Variant{n}"),
+                    };
+                    n += 1;
+                }
+                taken.insert(name.clone());
+                name
+            })
+            .collect();
+        if e.name() == obj.name() {
+            return names;
+        }
     }
-    // Loop rather than suffix once: a type literally named `{base}Variant`
-    // would otherwise reintroduce the very duplicate this guards against.
-    let mut candidate = format!("{base}Variant");
-    let mut n = 2;
-    while reserved_type_names.contains(&candidate) {
-        candidate = format!("{base}Variant{n}");
-        n += 1;
-    }
-    candidate
+    unreachable!("enum `{}` with variant classes is not in its component", obj.name())
 }
 
 fn generate_error_handler(dart_cls_name: &str, ffi_converter_name: &str) -> dart::Tokens {
@@ -195,12 +213,10 @@ fn generate_error_handler(dart_cls_name: &str, ffi_converter_name: &str) -> dart
 fn generate_flat_error(obj: &Enum, type_helper: &dyn TypeHelperRenderer) -> dart::Tokens {
     let dart_cls_name = &DartCodeOracle::class_name(obj.name());
     let ffi_converter_name = &obj.as_codetype().ffi_converter_name();
-    let reserved_type_names = reserved_type_names(type_helper);
-    let variants: Vec<(usize, String)> = obj
-        .variants()
-        .iter()
+    let variants: Vec<(usize, String)> = variant_class_names(type_helper.get_ci(), obj)
+        .into_iter()
         .enumerate()
-        .map(|(i, v)| (i + 1, variant_class_name(&reserved_type_names, dart_cls_name, v.name())))
+        .map(|(i, name)| (i + 1, name))
         .collect();
     let error_handler_class = generate_error_handler(dart_cls_name, ffi_converter_name);
 
@@ -350,16 +366,13 @@ pub fn generate_enum(obj: &Enum, type_helper: &dyn TypeHelperRenderer) -> dart::
         fn field_ffi_converter_name(field: &Field) -> String {
             field.as_type().as_codetype().ffi_converter_name().replace("Error", "Exception")
         }
-        let reserved_type_names = reserved_type_names(type_helper);
-        let variant_class_name = |variant_name: &str| -> String {
-            variant_class_name(&reserved_type_names, dart_cls_name, variant_name)
-        };
+        let class_names = variant_class_names(ci, obj);
 
         for (index, variant_obj) in obj.variants().iter().enumerate() {
             for f in variant_obj.fields() {
                 type_helper.include_once_check(&f.as_codetype().canonical_name(), &f.as_type());
             }
-            let variant_dart_cls_name = &variant_class_name(variant_obj.name());
+            let variant_dart_cls_name = &class_names[index];
 
             // Prepare constructor parameters
             let constructor_params = variant_obj
@@ -494,9 +507,9 @@ pub fn generate_enum(obj: &Enum, type_helper: &dyn TypeHelperRenderer) -> dart::
                     final index = buf.buffer.asByteData(buf.offsetInBytes).getInt32(0);
                     final subview = Uint8List.view(buf.buffer, buf.offsetInBytes + 4);
                     switch(index) {
-                        $(for (index, variant) in obj.variants().iter().enumerate() =>
+                        $(for (index, name) in class_names.iter().enumerate() =>
                         case $(index + 1):
-                            final lifted = $(variant_class_name(variant.name())).read(subview);
+                            final lifted = $name.read(subview);
                             return LiftRetVal<$dart_cls_name>(lifted.value, lifted.bytesRead - subview.offsetInBytes + 4);
                         )
                         default:  throw UniffiInternalError(UniffiInternalError.unexpectedEnumCase, "Unable to determine enum variant");
@@ -607,5 +620,69 @@ mod tests {
         assert!(plain.contains("enum Plain implements Exception"), "{plain}");
         assert!(plain.contains("class PlainErrorHandler"), "{plain}");
         assert!(!plain.contains("FfiConverterString"), "{plain}");
+    }
+
+    #[test]
+    fn variant_classes_never_share_a_name() {
+        let ci = ci(r#"
+            namespace fixture {
+                FailedProbeException echo(FailedProbeException v);
+            };
+            [Custom] typedef string FailedProbeException;
+            [Error] enum ProbeError { "TimeoutError", "TimeoutException", "Failed" };
+            [Error] interface RichError { TimeoutError(i32 code); TimeoutException(i32 code); };
+            [Enum] interface Event { ChannelNode(i32 id); };
+            [Enum] interface NodeEvent { Channel(i32 id); };
+            enum Plain { "A" };
+        "#);
+        let names = |name: &str| variant_class_names(&ci, ci.get_enum_definition(name).unwrap());
+
+        assert_eq!(
+            names("ProbeError"),
+            [
+                "TimeoutExceptionProbeException",
+                "TimeoutExceptionProbeExceptionVariant",
+                "FailedProbeExceptionVariant",
+            ]
+        );
+        assert_eq!(
+            names("RichError"),
+            ["TimeoutExceptionRichException", "TimeoutExceptionRichExceptionVariant"]
+        );
+        assert_eq!(names("Event"), ["ChannelNodeEvent"]);
+        assert_eq!(names("NodeEvent"), ["ChannelNodeEventVariant"]);
+
+        let mut all = reserved_type_names(&ci).into_iter().collect::<Vec<_>>();
+        for e in ci.enum_definitions().iter().filter(|e| !e.is_flat() || is_flat_error(&ci, e)) {
+            all.extend(variant_class_names(&ci, e));
+        }
+        let unique = all.iter().collect::<HashSet<_>>();
+        assert_eq!(unique.len(), all.len(), "{all:?}");
+    }
+
+    #[test]
+    fn a_flat_error_never_takes_the_name_of_a_variant_with_fields() {
+        // `Event::ChannelNode` and `NodeEvent::Channel` both make
+        // `ChannelNodeEvent`, which `NodeEvent` had before flat errors had
+        // classes, so it keeps it even though `Event` sorts first.
+        let ci = ci(r#"
+            namespace fixture {};
+            [Error] enum Event { "ChannelNode" };
+            [Enum] interface NodeEvent { Channel(i32 id); };
+        "#);
+        let names = |name: &str| variant_class_names(&ci, ci.get_enum_definition(name).unwrap());
+        assert_eq!(names("NodeEvent"), ["ChannelNodeEvent"]);
+        assert_eq!(names("Event"), ["ChannelNodeEventVariant"]);
+    }
+
+    #[test]
+    fn a_variant_class_never_takes_an_object_interface_name() {
+        let ci = ci(r#"
+            namespace fixture {};
+            interface Wallet { constructor(); };
+            [Error] enum Interface { "Wallet" };
+        "#);
+        let interface = ci.get_enum_definition("Interface").unwrap();
+        assert_eq!(variant_class_names(&ci, interface), ["WalletInterfaceVariant"]);
     }
 }
