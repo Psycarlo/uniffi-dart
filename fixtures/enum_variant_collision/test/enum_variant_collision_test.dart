@@ -43,6 +43,19 @@ void main() {
     );
   });
 
+  test('a switch over a flat error\'s classes is exhaustive', () {
+    // Compiles only because the base class is sealed.
+    String describe(ProbeException e) => switch (e) {
+      TimeoutExceptionProbeException() => 'timeout error',
+      TimeoutExceptionProbeExceptionVariant() => 'timeout exception',
+      FailedProbeExceptionVariant() => 'failed',
+    };
+    expect(
+      () => probe(variant: 2),
+      throwsA(predicate<ProbeException>((e) => describe(e) == 'failed')),
+    );
+  });
+
   test('a flat error variant clashing with a custom type is disambiguated', () {
     expect(
       () => probe(variant: 2),

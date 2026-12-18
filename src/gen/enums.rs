@@ -221,7 +221,7 @@ fn generate_flat_error(obj: &Enum, type_helper: &dyn TypeHelperRenderer) -> dart
     let error_handler_class = generate_error_handler(dart_cls_name, ffi_converter_name);
 
     quote! {
-        abstract class $dart_cls_name implements Exception {
+        sealed class $dart_cls_name implements Exception {
             final String message;
 
             $dart_cls_name(this.message);
@@ -269,7 +269,9 @@ fn generate_flat_error(obj: &Enum, type_helper: &dyn TypeHelperRenderer) -> dart
                     $(for (index, variant_cls_name) in &variants =>
                     $variant_cls_name() => $(*index),
                     )
+                    $(if variants.is_empty() =>
                     _ => throw UniffiInternalError(UniffiInternalError.unexpectedEnumCase, "Unable to determine enum variant"),
+                    )
                 };
                 buf.buffer.asByteData(buf.offsetInBytes).setInt32(0, index);
                 return 4;
