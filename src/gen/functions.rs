@@ -16,7 +16,8 @@ pub fn generate_function(func: &Function, type_helper: &dyn TypeHelperRenderer) 
         quote!({$(for arg in &func.arguments() =>
             $(render_argument_param(
                 arg,
-                arg.as_renderable().render_type(&arg.as_type(), type_helper)
+                arg.as_renderable().render_type(&arg.as_type(), type_helper),
+                type_helper.get_ci()
             )),
         )})
     };

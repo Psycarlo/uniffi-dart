@@ -148,7 +148,8 @@ pub fn generate_object(obj: &Object, type_helper: &dyn TypeHelperRenderer) -> da
             quote!({$(for arg in constructor.arguments() =>
                 $(render_argument_param(
                     arg,
-                    quote!($(DartCodeOracle::dart_type_label(Some(&arg.as_type()))))
+                    quote!($(DartCodeOracle::dart_type_label(Some(&arg.as_type())))),
+                    type_helper.get_ci()
                 )),
             )})
         };
@@ -496,7 +497,8 @@ pub fn generate_method(func: &Method, type_helper: &dyn TypeHelperRenderer) -> d
         quote!({$(for arg in &func.arguments() =>
             $(render_argument_param(
                 arg,
-                arg.as_renderable().render_type(&arg.as_type(), type_helper)
+                arg.as_renderable().render_type(&arg.as_type(), type_helper),
+                type_helper.get_ci()
             )),
         )})
     };
@@ -837,7 +839,8 @@ fn generate_interface_method(
         quote!({$(for arg in method.arguments() =>
             $(render_argument_param(
                 arg,
-                arg.as_renderable().render_type(&arg.as_type(), type_helper)
+                arg.as_renderable().render_type(&arg.as_type(), type_helper),
+                type_helper.get_ci()
             )),
         )})
     };

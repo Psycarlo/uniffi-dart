@@ -129,6 +129,12 @@ fn debug_struct_field<'a>(debug: &'a str, field: &str) -> Option<&'a str> {
     None
 }
 
+/// Whether each variant of this enum becomes its own Dart class: a flat error
+/// (one class per variant carrying the message), or an enum with fields.
+pub(crate) fn has_variant_classes(ci: &ComponentInterface, obj: &Enum) -> bool {
+    !obj.is_flat() || is_flat_error(ci, obj)
+}
+
 /// The type names a variant class must not take, as each is declared in, or
 /// imported into, this component's Dart file: records, enums, objects and their
 /// interfaces, callback interfaces, and custom types, whose name is a `typedef`.
@@ -655,7 +661,7 @@ mod tests {
         assert_eq!(names("NodeEvent"), ["ChannelNodeEventVariant"]);
 
         let mut all = reserved_type_names(&ci).into_iter().collect::<Vec<_>>();
-        for e in ci.enum_definitions().iter().filter(|e| !e.is_flat() || is_flat_error(&ci, e)) {
+        for e in ci.enum_definitions().iter().filter(|e| has_variant_classes(&ci, e)) {
             all.extend(variant_class_names(&ci, e));
         }
         let unique = all.iter().collect::<HashSet<_>>();
