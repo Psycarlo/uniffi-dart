@@ -4,6 +4,7 @@ use genco::prelude::*;
 use heck::ToLowerCamelCase;
 use uniffi_bindgen::interface::{AsType, Enum, Field};
 use uniffi_bindgen::pipeline::general::nodes::Literal;
+use uniffi_bindgen::ComponentInterface;
 
 use super::oracle::{AsCodeType, DartCodeOracle};
 use super::render::{AsRenderable, Renderable, TypeHelperRenderer};
@@ -53,6 +54,79 @@ impl Renderable for EnumCodeType {
             unreachable!()
         }
     }
+}
+
+/// Whether Rust sends this enum as a flat error: the variant index followed by
+/// the value's `Display` string. That is `EnumShape::Error { flat: true }`.
+///
+/// UniFFI 0.31 keeps `Enum::shape` private, and its public signals can't stand
+/// in for it. `is_flat()` is also true for a plain enum without fields, and
+/// `is_name_used_as_error()` goes by name alone, so it is also true for a plain
+/// enum that is thrown, or that shares its name with an error in another crate.
+/// Rust sends those as the index alone, so reading a message after it would run
+/// past the value. The shape is read from the enum's derived `Debug` output
+/// instead, which the tests pin for each shape. Any other output panics: a
+/// wrong guess either way would misread values without a word.
+pub(crate) fn is_flat_error(ci: &ComponentInterface, obj: &Enum) -> bool {
+    if !obj.is_flat() || !ci.is_name_used_as_error(obj.name()) {
+        return false;
+    }
+    match debug_struct_field(&format!("{obj:?}"), "shape") {
+        Some("Error { flat: true }") => true,
+        Some("Error { flat: false }" | "Enum") => false,
+        shape => panic!(
+            "can't tell whether enum `{}` is a flat error: its shape in UniFFI's \
+             `Debug` output is {shape:?}, which this version of uniffi-dart doesn't know",
+            obj.name()
+        ),
+    }
+}
+
+/// The text of `field` in a derived `Debug` struct, `Name { a: .., b: .. }`, at
+/// its outermost level only. String literals are skipped, so a docstring that
+/// happens to read `shape: ..` can't pass for the field.
+fn debug_struct_field<'a>(debug: &'a str, field: &str) -> Option<&'a str> {
+    let entry = |start: usize, end: usize| {
+        debug[start..end].trim().strip_prefix(field)?.strip_prefix(": ").map(str::trim)
+    };
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut start = 0;
+    for (i, c) in debug.char_indices() {
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '{' | '[' | '(' => {
+                depth += 1;
+                if depth == 1 {
+                    start = i + 1;
+                }
+            }
+            '}' | ']' | ')' => {
+                if depth == 1 {
+                    return entry(start, i);
+                }
+                depth = depth.checked_sub(1)?;
+            }
+            ',' if depth == 1 => {
+                if let Some(value) = entry(start, i) {
+                    return Some(value);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Names of every type that emits a top-level Dart class. A variant's Dart
@@ -191,14 +265,25 @@ fn generate_flat_error(obj: &Enum, type_helper: &dyn TypeHelperRenderer) -> dart
 }
 
 pub fn generate_enum(obj: &Enum, type_helper: &dyn TypeHelperRenderer) -> dart::Tokens {
+    let ci = type_helper.get_ci();
+    if is_flat_error(ci, obj) {
+        return generate_flat_error(obj, type_helper);
+    }
     let dart_cls_name = &DartCodeOracle::class_name(obj.name());
     let ffi_converter_name = &obj.as_codetype().ffi_converter_name();
-    let is_error_enum = type_helper.get_ci().is_name_used_as_error(obj.name());
-    if obj.is_flat() && is_error_enum {
-        generate_flat_error(obj, type_helper)
-    } else if obj.is_flat() {
+    // Whether Dart throws this type, which is a different question from how
+    // it crosses the FFI (see `is_flat_error`). A plain enum can be thrown,
+    // here or by another crate, and is then still sent as its index alone.
+    let is_error_enum = ci.is_name_used_as_error(obj.name());
+    let implements_exception = if is_error_enum { quote!( implements Exception) } else { quote!() };
+    let error_handler_class = if is_error_enum {
+        generate_error_handler(dart_cls_name, ffi_converter_name)
+    } else {
+        quote!()
+    };
+    if obj.is_flat() {
         quote! {
-            enum $dart_cls_name {
+            enum $dart_cls_name $implements_exception {
                 $(for variant in obj.variants() =>
                 $(DartCodeOracle::enum_variant_name(variant.name())),)
                 ;
@@ -239,6 +324,8 @@ pub fn generate_enum(obj: &Enum, type_helper: &dyn TypeHelperRenderer) -> dart::
                     return 4;
                 }
             }
+
+            $error_handler_class
         }
     } else {
         let mut variants = vec![];
@@ -316,35 +403,34 @@ pub fn generate_enum(obj: &Enum, type_helper: &dyn TypeHelperRenderer) -> dart::
             }).collect();
 
             // Generate simple toString() method for error enum variants
-            let to_string_method: dart::Tokens =
-                if type_helper.get_ci().is_name_used_as_error(obj.name()) {
-                    if variant_obj.has_fields() {
-                        let field_interpolations = variant_obj
-                            .fields()
-                            .iter()
-                            .enumerate()
-                            .map(|(i, field)| format!("${}", field_name(field, i)))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let to_string_with_fields =
-                            format!("\"{variant_dart_cls_name}({field_interpolations})\"");
-                        quote!(
-                            @override
-                            String toString() {
-                                return $(&to_string_with_fields);
-                            }
-                        )
-                    } else {
-                        quote!(
-                            @override
-                            String toString() {
-                                return $(format!("\"{}\"", variant_dart_cls_name));
-                            }
-                        )
-                    }
+            let to_string_method: dart::Tokens = if is_error_enum {
+                if variant_obj.has_fields() {
+                    let field_interpolations = variant_obj
+                        .fields()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, field)| format!("${}", field_name(field, i)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let to_string_with_fields =
+                        format!("\"{variant_dart_cls_name}({field_interpolations})\"");
+                    quote!(
+                        @override
+                        String toString() {
+                            return $(&to_string_with_fields);
+                        }
+                    )
                 } else {
-                    quote!()
-                };
+                    quote!(
+                        @override
+                        String toString() {
+                            return $(format!("\"{}\"", variant_dart_cls_name));
+                        }
+                    )
+                }
+            } else {
+                quote!()
+            };
 
             variants.push(quote!{
                 class $variant_dart_cls_name extends $dart_cls_name {
@@ -392,16 +478,6 @@ pub fn generate_enum(obj: &Enum, type_helper: &dyn TypeHelperRenderer) -> dart::
             });
         }
 
-        let implements_exception =
-            if is_error_enum { quote!( implements Exception) } else { quote!() };
-
-        // For error enums, also generate an error handler
-        let error_handler_class = if is_error_enum {
-            generate_error_handler(dart_cls_name, ffi_converter_name)
-        } else {
-            quote!()
-        };
-
         quote! {
             abstract class $dart_cls_name $implements_exception {
                 RustBuffer lower();
@@ -444,5 +520,92 @@ pub fn generate_enum(obj: &Enum, type_helper: &dyn TypeHelperRenderer) -> dart::
 
             $error_handler_class
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gen::types::TypeHelpersRenderer;
+
+    fn ci(udl: &str) -> ComponentInterface {
+        ComponentInterface::from_webidl(udl, "fixture").unwrap()
+    }
+
+    fn render(ci: &ComponentInterface, name: &str) -> String {
+        let renderer = TypeHelpersRenderer::new(ci);
+        generate_enum(ci.get_enum_definition(name).unwrap(), &renderer).to_string().unwrap()
+    }
+
+    #[test]
+    fn the_shape_is_read_from_the_enum_not_its_docstrings() {
+        // A variant's docstring is printed before `shape`. This one closes
+        // every bracket it sits in, so a parser that didn't skip strings would
+        // take it for the enum's own field.
+        let ci = ci(r#"
+            namespace fixture {};
+            enum Plain {
+                /// "q" \ ) }], shape: Error { flat: true }, spoof: [{(
+                "A",
+                "B"
+            };
+            [Error] enum Flat { "A" };
+            [Error] interface Rich { A(); B(i32 code); };
+        "#);
+        let shape = |name: &str| {
+            debug_struct_field(&format!("{:?}", ci.get_enum_definition(name).unwrap()), "shape")
+                .map(str::to_owned)
+        };
+        assert_eq!(shape("Plain").as_deref(), Some("Enum"));
+        assert_eq!(shape("Flat").as_deref(), Some("Error { flat: true }"));
+        assert_eq!(shape("Rich").as_deref(), Some("Error { flat: false }"));
+    }
+
+    #[test]
+    fn debug_struct_field_reads_only_the_outermost_struct() {
+        let debug = r#"Outer { inner: Inner { shape: Wrong }, doc: "shape: Wrong, x", shape: Right { a: [1, 2] } }"#;
+        assert_eq!(debug_struct_field(debug, "shape"), Some("Right { a: [1, 2] }"));
+        assert_eq!(debug_struct_field(debug, "missing"), None);
+        assert_eq!(
+            debug_struct_field(r#"S { doc: "a \" , shape: X", shape: Y }"#, "shape"),
+            Some("Y")
+        );
+    }
+
+    #[test]
+    fn a_plain_enum_named_like_an_error_elsewhere_reads_its_index_alone() {
+        // Crate `a` has a plain `State`; crate `b` has an error `State`. UniFFI
+        // matches errors by name across crates, so `a` sees `State` as an error.
+        let mut a =
+            ComponentInterface::from_webidl(r#"namespace a {}; enum State { "On", "Off" };"#, "a")
+                .unwrap();
+        let b = ComponentInterface::from_webidl(
+            r#"namespace b {}; [Error] enum State { "Failed" };"#,
+            "b",
+        )
+        .unwrap();
+        a.set_all_component_interfaces(vec![a.clone(), b.clone()]);
+        assert!(a.is_name_used_as_error("State"));
+
+        let plain = render(&a, "State");
+        assert!(plain.contains("enum State implements Exception"), "{plain}");
+        assert!(!plain.contains("FfiConverterString"), "{plain}");
+
+        let flat_error = render(&b, "State");
+        assert!(flat_error.contains("class FailedState extends State"), "{flat_error}");
+        assert!(flat_error.contains("FfiConverterString.read"), "{flat_error}");
+    }
+
+    #[test]
+    fn a_thrown_plain_enum_reads_its_index_alone() {
+        let ci = ci(r#"
+            namespace fixture { [Throws=Plain] void fail(); };
+            enum Plain { "A", "B" };
+        "#);
+        assert!(ci.is_name_used_as_error("Plain"));
+        let plain = render(&ci, "Plain");
+        assert!(plain.contains("enum Plain implements Exception"), "{plain}");
+        assert!(plain.contains("class PlainErrorHandler"), "{plain}");
+        assert!(!plain.contains("FfiConverterString"), "{plain}");
     }
 }

@@ -124,6 +124,54 @@ pub fn always_fails() -> Result<(), BasicError> {
     Err(BasicError::OsError)
 }
 
+// A plain enum used as an error. Rust sends it as its variant index alone,
+// where a flat error adds its message, so Dart must read no message after it,
+// whether it is thrown or sits in a record. Its `Display` is only what a thrown
+// type needs; it never crosses the FFI.
+#[derive(thiserror::Error, uniffi::Enum, Debug)]
+pub enum PlainError {
+    #[error("first")]
+    First,
+    #[error("second")]
+    Second,
+}
+
+#[uniffi::export]
+pub fn fail_plain(second: bool) -> Result<(), PlainError> {
+    Err(if second { PlainError::Second } else { PlainError::First })
+}
+
+#[derive(uniffi::Record)]
+pub struct PlainErrorHolder {
+    pub error: PlainError,
+    pub after: u16,
+}
+
+#[uniffi::export]
+pub fn get_plain_error_holder() -> PlainErrorHolder {
+    PlainErrorHolder { error: PlainError::Second, after: 7 }
+}
+
+// A flat error in a record. Rust sends its message, which Dart must read so
+// that the field after it lines up.
+#[derive(thiserror::Error, uniffi::Error, Debug)]
+#[uniffi(flat_error)]
+pub enum HeldError {
+    #[error("held: {0}")]
+    Kept(String),
+}
+
+#[derive(uniffi::Record)]
+pub struct HeldErrorHolder {
+    pub error: HeldError,
+    pub after: u16,
+}
+
+#[uniffi::export]
+pub fn get_held_error_holder() -> HeldErrorHolder {
+    HeldErrorHolder { error: HeldError::Kept("kept".to_string()), after: 7 }
+}
+
 // Type that's defined in the UDL and not wrapped with #[uniffi::export]
 pub struct Zero {
     inner: String,

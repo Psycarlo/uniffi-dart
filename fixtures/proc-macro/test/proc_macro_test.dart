@@ -102,6 +102,30 @@ void main() {
       defaultObject.dispose();
     });
 
+    test('a thrown plain enum reads its index alone', () {
+      expect(() => failPlain(second: false), throwsA(PlainException.first));
+      expect(() => failPlain(second: true), throwsA(PlainException.second));
+    });
+
+    test('a plain enum used as an error leaves the next field in a record', () {
+      final holder = getPlainErrorHolder();
+      expect(holder.error, PlainException.second);
+      expect(holder.after, 7);
+    });
+
+    test('a flat error in a record carries its message', () {
+      final holder = getHeldErrorHolder();
+      expect(
+        holder.error,
+        isA<KeptHeldException>().having(
+          (e) => e.message,
+          'message',
+          'held: kept',
+        ),
+      );
+      expect(holder.after, 7);
+    });
+
     test('callback interfaces', () {
       final callback = DartTestCallback();
 
