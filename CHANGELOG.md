@@ -2,6 +2,53 @@
 
 All notable changes to uniffi-dart will be documented in this file.
 
+## v0.3.0 (unreleased)
+
+### Breaking changes
+
+- **BREAKING**: Generate flat errors as one exception class per variant instead
+  of a Dart enum, so they carry the Rust `Display` string as `message` (#198)
+
+#### Migrating flat errors
+
+A flat error is a Rust error marked `#[uniffi(flat_error)]`, or an
+`[Error] enum` in UDL. Each variant is now a class named `{Variant}{Enum}` that
+extends the sealed error class. If that name is already taken, the class gets a
+`Variant` suffix.
+
+Throw an instance of the variant's class, with a message:
+
+```dart
+// Before
+throw SimpleException.badArgument;
+
+// After
+throw BadArgumentSimpleException('message');
+```
+
+Replace `==` comparisons and `switch` cases with type checks:
+
+```dart
+// Before
+if (e == SimpleException.badArgument) { /* ... */ }
+switch (e) {
+  case SimpleException.badArgument: // ...
+  case SimpleException.unexpectedError: // ...
+}
+
+// After
+if (e is BadArgumentSimpleException) { /* ... */ }
+switch (e) {
+  case BadArgumentSimpleException(): // ...
+  case UnexpectedExceptionSimpleException(): // ...
+}
+```
+
+Parameters and fields that default to a flat error variant are now required, so
+pass them explicitly.
+
+Plain enums stay Dart enums, even when they're thrown as errors.
+
 ## v0.2.1+v0.31.2
 
 ### Changes
